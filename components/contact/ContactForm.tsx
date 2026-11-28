@@ -41,6 +41,7 @@ export function ContactForm() {
   const [whatsapp, setWhatsapp] = useState("");
   const [email, setEmail] = useState("");
   const [message, setMessage] = useState("");
+  const [honeypot, setHoneypot] = useState("");
   const [status, setStatus] = useState<SubmitStatus>("idle");
   const [errorMessage, setErrorMessage] = useState("");
   const [whatsappUrl, setWhatsappUrl] = useState<string | null>(null);
@@ -66,7 +67,10 @@ export function ContactForm() {
         body: JSON.stringify({
           nome: name,
           whatsapp,
+          email,
           interesse: message,
+          // Campo de isca: humanos deixam vazio; robôs costumam preencher.
+          website: honeypot,
         }),
       });
 
@@ -102,6 +106,17 @@ export function ContactForm() {
 
   return (
     <form onSubmit={handleSubmit} className="space-y-3">
+      <input
+        type="text"
+        name="website"
+        tabIndex={-1}
+        autoComplete="off"
+        aria-hidden="true"
+        value={honeypot}
+        onChange={(e) => setHoneypot(e.target.value)}
+        className="absolute h-px w-px overflow-hidden opacity-0"
+        style={{ left: "-10000px" }}
+      />
       <input
         type="text"
         required

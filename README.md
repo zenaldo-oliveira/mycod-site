@@ -40,11 +40,15 @@ Crie um `.env.local` na raiz do projeto e mantenha-o fora do Git.
 | --- | --- |
 | `NEXT_PUBLIC_SUPABASE_URL` | URL do projeto Supabase que recebe os contatos |
 | `NEXT_PUBLIC_SUPABASE_ANON_KEY` | Chave pública do Supabase |
-| `SUPABASE_SERVICE_ROLE_KEY` | Chave opcional de uso exclusivo do servidor. Quando definida, é usada no lugar da chave pública no fluxo de contatos |
-| `WHATSAPP_PROVIDER` | Seleção do provedor de notificações |
-| `LEAD_NOTIFICATION_WHATSAPP` | Número da equipe que recebe as notificações de novos contatos |
+| `SUPABASE_SERVICE_ROLE_KEY` | Chave de uso exclusivo do servidor para gravar leads. Recomendada; sem ela, o fluxo usa a chave pública e depende do RLS |
+| `GMAIL_USER` | Conta Gmail empresarial que envia os avisos de novos leads |
+| `GMAIL_APP_PASSWORD` | Senha de app dessa conta (exige verificação em duas etapas). Nunca commitar |
+| `LEAD_NOTIFICATION_EMAIL` | E-mail da equipe que recebe os avisos. Se ausente, usa `GMAIL_USER` |
+| `LEADS_RETRY_SECRET` | Segredo para `POST /api/leads/reenviar` (reenvio de avisos que falharam). Sem ele, a rota fica desligada |
 
-**WhatsApp:** os links de orçamento abrem uma conversa para o visitante enviar a mensagem. Os avisos automáticos do formulário são outro fluxo e ainda funcionam em modo de simulação. A integração real com a Z-API está pendente em `lib/whatsapp/zApiWhatsAppService.ts`.
+**Avisos de leads:** cada lead salvo gera um e-mail à equipe. Se o envio falhar, a linha fica com `notificacao_status = falhou`, e `POST /api/leads/reenviar` com `Authorization: Bearer <LEADS_RETRY_SECRET>` tenta de novo (até 5 vezes por lead). A migração `supabase/migrations/20261128000000_leads_captacao.sql` deve ser aplicada antes de publicar esta versão.
+
+**WhatsApp:** os links de orçamento abrem uma conversa para o visitante enviar a mensagem. A integração automática com a Z-API não está contratada; `lib/whatsapp/zApiWhatsAppService.ts` permanece como stub.
 
 ### Onde editar
 

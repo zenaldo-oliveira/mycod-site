@@ -6,5 +6,5 @@ export type NotificationResult = {
 };
 
 export interface NotificationService {
-  send(recipient: string, message: string): Promise<NotificationResult>;
+  send(recipient: string, message: string, subject?: string): Promise<NotificationResult>;
 }

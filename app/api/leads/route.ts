@@ -1,29 +1,39 @@
 import { getSupabaseServerClient } from "@/lib/supabase/server";
-import { getNotificationService } from "@/lib/notifications/getNotificationService";
-import {
-  buildLeadNotificationMessage,
-  type LeadNotificationData,
-} from "@/lib/whatsapp/buildLeadNotificationMessage";
-import { shouldSkipDuplicateNotification } from "@/lib/whatsapp/notificationDedupe";
 import {
   computeQualificationScore,
   classifyQualification,
   isValidQualificationStatus,
   isValidQualificationScore,
+  type QualificationStatus,
 } from "@/lib/leads/scoring";
 import { normalizeWhatsapp } from "@/lib/leads/normalizeWhatsapp";
+import {
+  LIMITE_BODY_BYTES,
+  NOME_CAMPO_ISCA,
+  isoAgora,
+  montarDadosExtras,
+  notificacaoRecente,
+  sanitizarTexto,
+  validarEmail,
+} from "@/lib/leads/captura";
+import {
+  assuntoDoAviso,
+  mensagemDaLinha,
+  notificarEquipe,
+  registrarResultadoNotificacao,
+  marcarNotificacaoIgnorada,
+} from "@/lib/leads/registro";
 
 const MAX_FIELD_LENGTH = 200;
 
-// Destinatário da notificação de novo lead. Lido só no servidor — nunca
-// prefixado com NEXT_PUBLIC_, nunca enviado ao client.
-const NOTIFICATION_RECIPIENT = process.env.LEAD_NOTIFICATION_WHATSAPP ?? "";
-
-// Rate limit em memória, por instância: /api/leads é pública e um visitante
-// a chama poucas vezes por sessão, então o limite é apertado.
+// Rate limit em memória, por instância. Protege de rajadas simples, mas não é
+// global em serverless: cada instância tem o próprio contador (ver relatório).
 const RATE_LIMIT_WINDOW_MS = 60_000;
 const RATE_LIMIT_MAX_REQUESTS = 5;
 const requestTimestamps = new Map<string, number[]>();
+
+const ORIGEM_CONTATO = "Portfólio — Formulário de Contato";
+const ORIGEM_IA = "Portfólio — MyCod AI";
 
 function getClientIp(req: Request) {
   const forwardedFor = req.headers.get("x-forwarded-for");
@@ -51,121 +61,242 @@ function isRateLimited(ip: string) {
   return false;
 }
 
-function isNonEmptyString(
-  value: unknown,
-  maxLength = MAX_FIELD_LENGTH,
-): value is string {
-  return (
-    typeof value === "string" &&
-    value.trim().length > 0 &&
-    value.length <= maxLength
-  );
-}
-
 function optionalString(value: unknown, maxLength = MAX_FIELD_LENGTH) {
-  return isNonEmptyString(value, maxLength) ? value.trim() : undefined;
+  return sanitizarTexto(value, maxLength);
 }
 
-async function notifyLead(message: string, dedupeKey: string) {
-  if (!NOTIFICATION_RECIPIENT) {
-    console.error(
-      "Notificação de lead não enviada: variável LEAD_NOTIFICATION_WHATSAPP não configurada.",
-    );
-    return;
-  }
+type Existente = {
+  id: string | number;
+  notificado_em: string | null;
+  notificacao_tentativas: number | null;
+  dados_extras: Record<string, string> | null;
+};
 
-  if (shouldSkipDuplicateNotification(dedupeKey)) {
-    console.log(
-      `[WHATSAPP] Notificação ignorada — já enviada recentemente para "${dedupeKey}".`,
-    );
-    return;
-  }
-
-  try {
-    const result = await getNotificationService().send(
-      NOTIFICATION_RECIPIENT,
-      message,
-    );
-
-    if (!result.success) {
-      console.error("Falha ao enviar notificação de lead:", result.error);
-    }
-  } catch (notificationError) {
-    // Uma falha aqui nunca deve derrubar a resposta — o lead já foi salvo.
-    console.error("Erro inesperado ao notificar lead:", notificationError);
-  }
-}
-
-// Verifica se já existe um lead salvo para este WhatsApp normalizado — evita
-// linhas duplicadas no Supabase quando o mesmo visitante volta à conversa.
-async function findExistingLeadByWhatsapp(whatsapp: string) {
+// Deduplicação persistente: a mesma pessoa (mesmo WhatsApp normalizado) não gera
+// segunda linha. Lança erro se o banco falhar, para o chamador decidir.
+async function buscarPorWhatsapp(whatsapp: string): Promise<Existente | null> {
   const { data, error } = await getSupabaseServerClient()
     .from("leads")
-    .select("id")
+    .select("id, notificado_em, notificacao_tentativas, dados_extras")
     .eq("whatsapp", whatsapp)
+    .order("criado_em", { ascending: false })
     .limit(1)
     .maybeSingle();
 
-  if (error) {
-    console.error("Erro ao verificar lead existente:", error);
-    return null;
-  }
+  if (error) throw error;
 
-  return data as { id: string | number } | null;
+  return (data as Existente | null) ?? null;
 }
 
-// ===== Caminho legado: formulário de contato (app/contact) =====
-// Formato e comportamento inalterados — sempre insere, sempre tenta
-// notificar, sem score/qualificação (é um contato deliberado, não um sinal
-// inferido pela IA).
-async function handleLegacyContactLead(body: Record<string, unknown>) {
-  if (!isNonEmptyString(body.nome) || !isNonEmptyString(body.whatsapp)) {
-    return Response.json({ error: "Dados inválidos" }, { status: 400 });
-  }
+type DadosLead = {
+  nome: string;
+  whatsapp: string;
+  email?: string;
+  interesse?: string;
+  empresa?: string;
+  segmento?: string;
+  necessidade?: string;
+  origem: string;
+  extras: Record<string, string>;
+  projetoTipo?: string;
+  urgencia?: string;
+  orcamento?: string;
+  intencao?: string;
+  score?: number;
+  status?: QualificationStatus;
+};
 
-  const nome = body.nome.trim();
-  const whatsapp = body.whatsapp.trim();
-  const interesse = isNonEmptyString(body.interesse)
-    ? body.interesse.trim()
-    : "";
-  const empresa = optionalString(body.empresa);
-  const segmento = optionalString(body.segmento);
-  const necessidade = optionalString(body.necessidade);
+// Todos os campos conhecidos vão para colunas próprias; o restante fica em
+// dados_extras. Nenhum campo enviado pelo cliente é descartado.
+function colunasDoLead(dados: DadosLead) {
+  return {
+    nome: dados.nome,
+    whatsapp: dados.whatsapp,
+    interesse: dados.interesse ?? "",
+    email: dados.email ?? null,
+    empresa: dados.empresa ?? null,
+    segmento: dados.segmento ?? null,
+    necessidade: dados.necessidade ?? null,
+    origem: dados.origem,
+    projeto_tipo: dados.projetoTipo ?? null,
+    urgencia: dados.urgencia ?? null,
+    orcamento: dados.orcamento ?? null,
+    intencao: dados.intencao ?? null,
+    score: dados.score ?? null,
+    status_qualificacao: dados.status ?? null,
+    dados_extras: dados.extras,
+  };
+}
 
-  const { error } = await getSupabaseServerClient().from("leads").insert([
-    { nome, whatsapp, interesse },
-  ]);
+// Grava ou atualiza o lead, notifica a equipe e registra o resultado do aviso.
+async function processarLead(dados: DadosLead) {
+  let leadId: string | number;
+  let existente: Existente | null = null;
 
-  if (error) {
-    console.error("Erro ao salvar lead no Supabase:", error);
+  try {
+    existente = await buscarPorWhatsapp(dados.whatsapp);
+
+    if (existente) {
+      leadId = existente.id;
+      // Retorno do mesmo contato: atualiza só o que veio preenchido, sem apagar
+      // dados de envios anteriores. Campos extras são mesclados.
+      const preenchidos = Object.fromEntries(
+        Object.entries(colunasDoLead(dados)).filter(
+          ([chave, valor]) => chave !== "dados_extras" && valor !== null && valor !== "",
+        ),
+      );
+      const { error } = await getSupabaseServerClient()
+        .from("leads")
+        .update({
+          ...preenchidos,
+          dados_extras: { ...(existente.dados_extras ?? {}), ...dados.extras },
+          ultimo_envio_em: isoAgora(),
+        })
+        .eq("id", leadId);
+
+      if (error) throw error;
+    } else {
+      const { data, error } = await getSupabaseServerClient()
+        .from("leads")
+        .insert([
+          {
+            ...colunasDoLead(dados),
+            notificacao_status: "pendente",
+            notificacao_tentativas: 0,
+          },
+        ])
+        .select("id")
+        .single();
+
+      if (error) throw error;
+      leadId = (data as { id: string | number }).id;
+    }
+  } catch (error) {
+    console.error("Erro ao salvar lead:", error);
+
+    // O contato não pode se perder: a equipe é avisada mesmo sem registro no banco.
+    const alerta = await notificarEquipe(
+      mensagemDaLinha(
+        {
+          id: "não gerado",
+          nome: dados.nome,
+          whatsapp: dados.whatsapp,
+          email: dados.email,
+          interesse: dados.interesse,
+          empresa: dados.empresa,
+          segmento: dados.segmento,
+          necessidade: dados.necessidade,
+          projeto_tipo: dados.projetoTipo,
+          urgencia: dados.urgencia,
+          orcamento: dados.orcamento,
+          score: dados.score,
+          status_qualificacao: dados.status,
+          origem: dados.origem,
+          dados_extras: dados.extras,
+        },
+        "LEAD NÃO SALVO NO BANCO. Registrar manualmente no CRM.",
+      ),
+      assuntoDoAviso(dados.nome, "não salvo"),
+    );
+
+    if (!alerta.success) {
+      // Último recurso sem banco e sem e-mail: deixa rastro mínimo para recuperação manual.
+      console.error(
+        `LEAD PERDIDO (sem banco e sem aviso): ${dados.nome} / ${dados.whatsapp}. Motivo: ${alerta.error}`,
+      );
+    }
+
     return Response.json({ error: "Erro ao salvar lead" }, { status: 500 });
   }
 
-  const message = buildLeadNotificationMessage({
-    nome,
-    whatsapp,
-    empresa,
-    segmento,
-    interesse,
-    necessidade,
-    origin: "Portfólio — Formulário de Contato",
+  if (dados.status === "cold") {
+    await marcarNotificacaoIgnorada(leadId);
+    return Response.json({ success: true, saved: !existente, notified: false, status: dados.status });
+  }
+
+  // Mesmo contato notificado há pouco: não repete o aviso.
+  if (existente && notificacaoRecente(existente.notificado_em)) {
+    return Response.json({ success: true, saved: false, notified: false, motivo: "duplicado-recente" });
+  }
+
+  const aviso = existente ? `Retorno: contato já cadastrado (lead ID ${leadId}).` : undefined;
+  const resultado = await notificarEquipe(
+    mensagemDaLinha(
+      {
+        id: leadId,
+        nome: dados.nome,
+        whatsapp: dados.whatsapp,
+        email: dados.email,
+        interesse: dados.interesse,
+        empresa: dados.empresa,
+        segmento: dados.segmento,
+        necessidade: dados.necessidade,
+        projeto_tipo: dados.projetoTipo,
+        urgencia: dados.urgencia,
+        orcamento: dados.orcamento,
+        score: dados.score,
+        status_qualificacao: dados.status,
+        origem: dados.origem,
+        dados_extras: dados.extras,
+      },
+      aviso,
+    ),
+    assuntoDoAviso(dados.nome, aviso),
+  );
+
+  await registrarResultadoNotificacao(leadId, existente?.notificacao_tentativas ?? 0, resultado);
+
+  return Response.json({
+    success: true,
+    saved: !existente,
+    notified: resultado.success,
+    ...(dados.status ? { status: dados.status, score: dados.score } : {}),
   });
-
-  await notifyLead(message, `${nome.toLowerCase()}|${whatsapp}`);
-
-  return Response.json({ success: true });
 }
 
-// ===== Caminho novo: lead qualificado pelo MyCod AI =====
-async function handleAiQualifiedLead(body: Record<string, unknown>) {
-  if (!isNonEmptyString(body.name) || !isNonEmptyString(body.whatsapp)) {
+// ===== Caminho legado: formulário de contato (components/contact/ContactForm) =====
+async function handleLegacyContactLead(body: Record<string, unknown>) {
+  const nome = optionalString(body.nome);
+  const whatsappBruto = optionalString(body.whatsapp);
+
+  if (!nome || !whatsappBruto) {
     return Response.json({ error: "Dados inválidos" }, { status: 400 });
   }
 
-  // Validação defensiva de score/status, se enviados pelo client — mas a
-  // decisão de notificar SEMPRE usa o score recalculado abaixo a partir dos
-  // sinais brutos, nunca o que o client afirma. Nunca confiar em dados
-  // enviados diretamente pelo browser.
+  const whatsapp = normalizeWhatsapp(whatsappBruto);
+
+  if (!whatsapp) {
+    return Response.json({ error: "WhatsApp inválido" }, { status: 400 });
+  }
+
+  const email = validarEmail(body.email);
+
+  if (email === null) {
+    return Response.json({ error: "E-mail inválido" }, { status: 400 });
+  }
+
+  return processarLead({
+    nome,
+    whatsapp,
+    email,
+    interesse: optionalString(body.interesse) ?? "",
+    empresa: optionalString(body.empresa),
+    segmento: optionalString(body.segmento),
+    necessidade: optionalString(body.necessidade),
+    origem: ORIGEM_CONTATO,
+    extras: montarDadosExtras(body, ["nome", "whatsapp", "email", "interesse", "empresa", "segmento", "necessidade"]),
+  });
+}
+
+// ===== Caminho novo: lead qualificado pelo MyCod AI (sem caller no branch main) =====
+async function handleAiQualifiedLead(body: Record<string, unknown>) {
+  const nome = optionalString(body.name);
+  const whatsappBruto = optionalString(body.whatsapp);
+
+  if (!nome || !whatsappBruto) {
+    return Response.json({ error: "Dados inválidos" }, { status: 400 });
+  }
+
   if (body.score !== undefined && !isValidQualificationScore(body.score)) {
     return Response.json({ error: "Score inválido" }, { status: 400 });
   }
@@ -174,70 +305,55 @@ async function handleAiQualifiedLead(body: Record<string, unknown>) {
     return Response.json({ error: "Status inválido" }, { status: 400 });
   }
 
-  const whatsapp = normalizeWhatsapp(body.whatsapp.trim());
+  const whatsapp = normalizeWhatsapp(whatsappBruto);
 
   if (!whatsapp) {
     return Response.json({ error: "WhatsApp inválido" }, { status: 400 });
   }
 
-  const name = body.name.trim().slice(0, MAX_FIELD_LENGTH);
-  const interest = optionalString(body.interest);
-  const projectType = optionalString(body.projectType);
-  const need = optionalString(body.need);
-  const urgency = optionalString(body.urgency);
-  const budget = optionalString(body.budget);
-  const intent = optionalString(body.intent);
+  const email = validarEmail(body.email);
 
+  if (email === null) {
+    return Response.json({ error: "E-mail inválido" }, { status: 400 });
+  }
+
+  const interesse = optionalString(body.interest);
+  const projetoTipo = optionalString(body.projectType);
+  const necessidade = optionalString(body.need);
+  const urgencia = optionalString(body.urgency);
+  const orcamento = optionalString(body.budget);
+  const intencao = optionalString(body.intent);
+
+  // A decisão de notificar usa sempre o score recalculado no servidor.
   const score = computeQualificationScore({
-    name,
+    name: nome,
     whatsapp,
-    interest,
-    projectType,
-    need,
-    urgency,
-    budget,
-    intent,
+    interest: interesse,
+    projectType: projetoTipo,
+    need: necessidade,
+    urgency: urgencia,
+    budget: orcamento,
+    intent: intencao,
   });
   const status = classifyQualification(score);
 
-  const existing = await findExistingLeadByWhatsapp(whatsapp);
-
-  if (!existing) {
-    const { error } = await getSupabaseServerClient().from("leads").insert([
-      { nome: name, whatsapp, interesse: interest ?? "" },
-    ]);
-
-    if (error) {
-      console.error("Erro ao salvar lead qualificado no Supabase:", error);
-      return Response.json({ error: "Erro ao salvar lead" }, { status: 500 });
-    }
-  }
-
-  // Nunca notificar leads frios — só warm/hot.
-  if (status === "cold") {
-    return Response.json({ success: true, saved: !existing, notified: false, status });
-  }
-
-  const notificationData: LeadNotificationData = {
-    nome: name,
+  return processarLead({
+    nome,
     whatsapp,
-    interesse: interest,
-    necessidade: need,
-    projectType,
-    urgency,
-    budget,
+    email,
+    interesse,
+    necessidade,
+    origem: ORIGEM_IA,
+    projetoTipo,
+    urgencia,
+    orcamento,
+    intencao,
     score,
     status,
-    origin: "Portfólio — MyCod AI",
-    leadId: existing?.id,
-  };
-
-  await notifyLead(
-    buildLeadNotificationMessage(notificationData),
-    `${name.toLowerCase()}|${whatsapp}`,
-  );
-
-  return Response.json({ success: true, saved: !existing, notified: true, status, score });
+    extras: montarDadosExtras(body, [
+      "name", "whatsapp", "email", "interest", "projectType", "need", "urgency", "budget", "intent", "score", "status",
+    ]),
+  });
 }
 
 export async function POST(req: Request) {
@@ -251,15 +367,33 @@ export async function POST(req: Request) {
       );
     }
 
-    const body = await req.json().catch(() => null);
+    const texto = await req.text();
 
-    if (!body || typeof body !== "object") {
+    if (texto.length > LIMITE_BODY_BYTES) {
+      return Response.json({ error: "Dados muito grandes" }, { status: 413 });
+    }
+
+    const body = (() => {
+      try {
+        return JSON.parse(texto) as unknown;
+      } catch {
+        return null;
+      }
+    })();
+
+    if (!body || typeof body !== "object" || Array.isArray(body)) {
       return Response.json({ error: "Dados inválidos" }, { status: 400 });
     }
 
     const record = body as Record<string, unknown>;
 
-    if (isNonEmptyString(record.nome)) {
+    // Honeypot: campo oculto que só robôs preenchem. Responde como sucesso, sem salvar.
+    if (typeof record[NOME_CAMPO_ISCA] === "string" && record[NOME_CAMPO_ISCA].trim() !== "") {
+      console.warn("Lead descartado pelo honeypot.");
+      return Response.json({ success: true, saved: false, notified: false });
+    }
+
+    if (optionalString(record.nome)) {
       return await handleLegacyContactLead(record);
     }
 

@@ -1,32 +1,20 @@
-import { getWhatsAppService } from "@/lib/whatsapp/getWhatsAppService";
-import type { NotificationResult, NotificationService } from "./types";
+import { EmailNotificationService } from "./emailNotificationService";
+import type { NotificationService } from "./types";
 
-// Hoje só existe um canal implementado de verdade — WhatsApp, via
-// getWhatsAppService() (que já resolve mock vs. Z-API pela env
-// WHATSAPP_PROVIDER, nunca no frontend). Esta camada existe para que o funil
-// de leads (app/api/leads/route.ts) dependa de um conceito genérico de
-// "notificação", não de WhatsApp especificamente — adicionar Telegram ou
-// e-mail no futuro significa estender resolveService() aqui, sem reescrever
-// o funil nem tocar em app/api/leads/route.ts.
-class WhatsAppNotificationService implements NotificationService {
-  async send(recipient: string, message: string): Promise<NotificationResult> {
-    const result = await getWhatsAppService().sendMessage(recipient, message);
-
-    return {
-      success: result.success,
-      channel: "whatsapp",
-      skipped: result.skipped,
-      error: result.error,
-    };
-  }
-}
-
+// Canal de aviso à equipe. Hoje: e-mail do Gmail empresarial (aprovado pelo
+// fundador). WhatsApp via Z-API continua fora deste fluxo até ser contratado.
 let service: NotificationService | null = null;
 
 export function getNotificationService(): NotificationService {
   if (!service) {
-    service = new WhatsAppNotificationService();
+    service = new EmailNotificationService();
   }
 
   return service;
+}
+
+// Destinatário dos avisos: variável do servidor. Se ausente, usa o próprio
+// Gmail empresarial como destino.
+export function destinatarioAvisos(): string {
+  return process.env.LEAD_NOTIFICATION_EMAIL ?? process.env.GMAIL_USER ?? "";
 }

@@ -3,6 +3,7 @@ import type { QualificationStatus } from "@/lib/leads/scoring";
 export type LeadNotificationData = {
   nome: string;
   whatsapp: string;
+  email?: string;
   empresa?: string;
   segmento?: string;
   interesse?: string;
@@ -14,6 +15,10 @@ export type LeadNotificationData = {
   status?: QualificationStatus;
   origin: string;
   leadId?: string | number;
+  // Demais campos enviados pelo cliente, preservados como texto.
+  extras?: Record<string, string>;
+  // Texto de alerta extra (ex.: lead não salvo, retorno de cliente conhecido).
+  aviso?: string;
 };
 
 const FALLBACK = "Não informado";
@@ -52,9 +57,13 @@ export function buildLeadNotificationMessage(lead: LeadNotificationData): string
     lines.push(`🏷️ Segmento: ${lead.segmento}`);
   }
 
-  lines.push(
-    `📱 WhatsApp: ${lead.whatsapp}`,
-    "",
+  lines.push(`📱 WhatsApp: ${lead.whatsapp}`);
+
+  if (lead.email) {
+    lines.push(`📧 E-mail: ${lead.email}`);
+  }
+
+  lines.push("",
     "🎯 Interesse:",
     lead.interesse || FALLBACK,
   );
@@ -84,10 +93,21 @@ export function buildLeadNotificationMessage(lead: LeadNotificationData): string
     );
   }
 
+  if (lead.extras && Object.keys(lead.extras).length > 0) {
+    lines.push("", "🧾 Demais campos enviados:");
+    for (const [chave, valor] of Object.entries(lead.extras)) {
+      lines.push(`- ${chave}: ${valor}`);
+    }
+  }
+
   lines.push("", "🌐 Origem:", lead.origin, "", "⏰ Data:", dataHora);
 
   if (lead.leadId !== undefined) {
     lines.push("", "🆔 Lead ID:", String(lead.leadId));
+  }
+
+  if (lead.aviso) {
+    lines.push("", `⚠️ ${lead.aviso}`);
   }
 
   return lines.join("\n");
