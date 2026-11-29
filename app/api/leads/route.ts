@@ -1,4 +1,4 @@
-import { getSupabaseServerClient } from "@/lib/supabase/server";
+import { getSupabaseServerClient, supabaseServidorConfigurado } from "@/lib/supabase/server";
 import {
   computeQualificationScore,
   classifyQualification,
@@ -357,6 +357,12 @@ async function handleAiQualifiedLead(body: Record<string, unknown>) {
 }
 
 export async function POST(req: Request) {
+  // Falha segura: sem a chave de serviço nada é lido, gravado ou enviado.
+  if (!supabaseServidorConfigurado()) {
+    console.error("Captação indisponível: SUPABASE_SERVICE_ROLE_KEY ausente no servidor.");
+    return Response.json({ error: "Captação indisponível no momento." }, { status: 503 });
+  }
+
   try {
     const ip = getClientIp(req);
 

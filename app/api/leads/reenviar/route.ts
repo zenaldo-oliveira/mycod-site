@@ -1,5 +1,5 @@
 import { timingSafeEqual } from "node:crypto";
-import { getSupabaseServerClient } from "@/lib/supabase/server";
+import { getSupabaseServerClient, supabaseServidorConfigurado } from "@/lib/supabase/server";
 import {
   MAX_TENTATIVAS_NOTIFICACAO,
   assuntoDoAviso,
@@ -28,6 +28,10 @@ export async function POST(req: Request) {
 
   if (!esperado) {
     return Response.json({ error: "Reenvio não configurado" }, { status: 503 });
+  }
+
+  if (!supabaseServidorConfigurado()) {
+    return Response.json({ error: "Reenvio indisponível: banco não configurado" }, { status: 503 });
   }
 
   if (!segredoValido(req.headers.get("authorization"), esperado)) {
